@@ -72,7 +72,15 @@ export function forEachJsonlRecord(
         compressedBytes = prefix;
         // A truncated frame yields only the decoded prefix. Feed new bytes to
         // the shared line parser; never treat this prefix as a complete EOF.
-        decoded = zstdDecompressSync!(compressedBytes);
+        // Node 25.6 returns the decoded prefix of a truncated frame. Node
+        // 24.22 and 26 throw Z_BUF_ERROR instead. Then read more bytes and
+        // decode again. The complete file must decode, so that error is real.
+        try {
+          decoded = zstdDecompressSync!(compressedBytes);
+        } catch (error) {
+          if (compressedPosition === fileSize) throw error;
+          continue;
+        }
         if (compressedPosition === fileSize) break;
       }
       const size = Math.min(length, decoded.length - decodedPosition);
