@@ -2,6 +2,12 @@
 
 All notable changes are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.1] - 2026-12-04
+
+### Fixed
+
+- Read truncated zstd prefixes on Node 24.22 and 26. These runtimes throw `Z_BUF_ERROR` for a truncated frame, so 0.7.0 counted compressed Codex logs as unreadable and dropped their time. The reader now reads more bytes and decodes again.
+
 ## [0.7.0] - 2026-11-15
 
 ### Fixed
