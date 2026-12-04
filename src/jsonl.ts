@@ -3,7 +3,9 @@ import * as fs from "node:fs";
 import * as zlib from "node:zlib";
 
 // Keep Node 18 support and compile against the existing Node 20 type baseline.
-const zstdDecompressSync = (zlib as typeof zlib & { zstdDecompressSync?: (data: Buffer) => Buffer }).zstdDecompressSync;
+const zstdDecompressSync = (zlib as typeof zlib & { zstdDecompressSync?: (data: Buffer, options?: zlib.ZlibOptions) => Buffer }).zstdDecompressSync;
+// Missing from older @types/node. Present wherever zstdDecompressSync exists.
+const zstdContinue = (zlib.constants as unknown as Record<string, number>).ZSTD_e_continue;
 export const supportsZstd = typeof zstdDecompressSync === "function";
 export let compressedSkippedFileCount = 0;
 const compressedSkippedFiles = new Set<string>();
@@ -72,16 +74,15 @@ export function forEachJsonlRecord(
         compressedBytes = prefix;
         // A truncated frame yields only the decoded prefix. Feed new bytes to
         // the shared line parser; never treat this prefix as a complete EOF.
-        // Node 25.6 returns the decoded prefix of a truncated frame. Node
-        // 24.22 and 26 throw Z_BUF_ERROR instead. Then read more bytes and
-        // decode again. The complete file must decode, so that error is real.
-        try {
-          decoded = zstdDecompressSync!(compressedBytes);
-        } catch (error) {
-          if (compressedPosition === fileSize) throw error;
-          continue;
-        }
-        if (compressedPosition === fileSize) break;
+        // The default flush mode ends the frame, and Node 24.22 and 26 then
+        // throw Z_BUF_ERROR for a prefix. ZSTD_e_continue returns the decoded
+        // prefix on every version. The complete file uses the default mode,
+        // so a truncated or corrupt file still throws.
+        const complete = compressedPosition === fileSize;
+        decoded = complete
+          ? zstdDecompressSync!(compressedBytes)
+          : zstdDecompressSync!(compressedBytes, { finishFlush: zstdContinue });
+        if (complete) break;
       }
       const size = Math.min(length, decoded.length - decodedPosition);
       decoded.copy(chunk, 0, decodedPosition, decodedPosition + size);

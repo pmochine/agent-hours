@@ -140,9 +140,9 @@ test("budgeted compressed reads grow prefixes for long first lines and stop befo
     const builtin = createRequire(import.meta.url)("node:zlib");
     const original = builtin.zstdDecompressSync;
     const inputs = [], outputs = [];
-    builtin.zstdDecompressSync = (data) => {
+    builtin.zstdDecompressSync = (data, options) => {
       inputs.push(data.length);
-      const output = original(data);
+      const output = original(data, options);
       outputs.push(output.length);
       return output;
     };
