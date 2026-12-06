@@ -78,11 +78,14 @@ function rows(db: Database, sql: string): Iterable<Row> {
 }
 
 type Summary = { cwd: string | null; subagent: boolean };
+type HistoryLine = { ts: number; windowMs: number; order: number };
 type History = {
-  byConversation: Map<string, number[]>;
+  byConversation: Map<string, HistoryLine[]>;
   firstWorkspace: Map<string, string>;
-  byWorkspace: Map<string, number[]>;
+  byWorkspace: Map<string, HistoryLine[]>;
 };
+const HISTORY_EARLY_MS = 5000;
+const HISTORY_QUEUED_MS = 30 * 60000;
 
 function workspaceUri(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -113,6 +116,7 @@ function readSummaries(DatabaseSync: DatabaseConstructor, home: string, unreadab
 function readHistory(home: string): History {
   const history: History = { byConversation: new Map(), firstWorkspace: new Map(), byWorkspace: new Map() };
   const file = path.join(home, "history.jsonl");
+  let order = 0;
   if (fs.existsSync(file)) forEachJsonlRecord(file, (record) => {
     const { timestamp, workspace, conversationId } = record;
     if (typeof timestamp !== "number" || !Number.isFinite(timestamp)) return;
@@ -122,33 +126,31 @@ function readHistory(home: string): History {
     if (id && rawWorkspace && !history.firstWorkspace.has(id)) {
       history.firstWorkspace.set(id, canonicalProjectPath(rawWorkspace));
     }
+    if (record.type === "slash_command") return;
     const index = id ? history.byConversation : history.byWorkspace;
     const key = id ?? canonicalProjectPath(rawWorkspace!);
-    const times = index.get(key) ?? [];
-    times.push(timestamp);
-    index.set(key, times);
+    const lines = index.get(key) ?? [];
+    lines.push({ ts: timestamp, windowMs: id ? HISTORY_QUEUED_MS : HISTORY_EARLY_MS, order: order++ });
+    index.set(key, lines);
   });
-  for (const index of [history.byConversation, history.byWorkspace]) {
-    for (const times of index.values()) times.sort((a, b) => a - b);
-  }
   return history;
 }
 
-function hasNearbyTime(times: number[] | undefined, ts: number): boolean {
-  if (!times) return false;
-  let low = 0;
-  let high = times.length;
-  while (low < high) {
-    const mid = Math.floor((low + high) / 2);
-    if (times[mid] < ts - 5000) low = mid + 1;
-    else high = mid;
+/** Each line claims the earliest eligible unassigned input in this conversation. */
+function matchHistory<T extends { ts: number }>(history: History, id: string, cwd: string | null, inputs: T[]): Set<T> {
+  const lines = [...(history.byConversation.get(id) ?? []), ...(cwd === null ? [] : history.byWorkspace.get(cwd) ?? [])]
+    .sort((a, b) => a.ts - b.ts || a.order - b.order);
+  const steps = [...inputs].sort((a, b) => a.ts - b.ts);
+  const matched = new Set<T>();
+  let next = 0;
+  for (const line of lines) {
+    // Future lines have the same or a later lower bound. Earlier steps
+    // can never match, but a step beyond this line's upper bound may.
+    while (next < steps.length && steps[next].ts < line.ts - HISTORY_EARLY_MS) next++;
+    if (next === steps.length) break;
+    if (steps[next].ts <= line.ts + line.windowMs) matched.add(steps[next++]);
   }
-  return low < times.length && times[low] <= ts + 5000;
-}
-
-function matchesHistory(history: History, id: string, cwd: string | null, ts: number): boolean {
-  return hasNearbyTime(history.byConversation.get(id), ts) ||
-    (cwd !== null && hasNearbyTime(history.byWorkspace.get(cwd), ts));
+  return matched;
 }
 
 type Fields = Map<number, number | Uint8Array>;
@@ -244,33 +246,42 @@ export function scanAgySessions(
     if (!cwd || (project !== undefined && cwd !== project && !(includeDescendants && cwd.startsWith(prefix)))) continue;
     const events: SessionEvent[] = [];
     const prompts: ScannedAgySession["prompts"] = [];
+    const inputs: { ts: number; event: SessionEvent; payload: unknown }[] = [];
     readDatabase(DatabaseSync, file, (db) => {
       for (const row of rows(db, "SELECT step_type, metadata, CASE WHEN step_type = 14 THEN step_payload END AS step_payload FROM steps ORDER BY idx")) {
         const meta = protobuf(row.metadata);
         const ts = timestamp(meta?.get(1));
         if (!meta || ts === null) continue;
         const end = Math.max(ts, ...[6, 7, 8, 32].map((field) => timestamp(meta.get(field)) ?? ts));
-        const human = row.step_type === 14 && !summary?.subagent && matchesHistory(history, id, cwd, ts);
-        const text = human ? stringField(protobuf(protobuf(row.step_payload)?.get(19)), 2) : null;
-        const relayed = text !== null && isRelayedPrompt(text, options.relayPrefixes ?? []);
         const edit = row.step_type === 132 ? editedFile(meta, cwd) : null;
-        const kind = human && !relayed ? "prompt" : "work";
         const reactionAnchor = row.step_type === 15;
-        events.push({
-          ts, kind, presence: kind === "prompt",
-          ...(relayed ? { relayed: true as const } : {}),
+        const event: SessionEvent = {
+          ts, kind: "work", presence: false,
           ...(reactionAnchor && end === ts ? { reactionAnchor: true } : {}),
           ...(edit ? { agentEdits: [edit] } : {}),
-        });
+        };
+        events.push(event);
+        if (row.step_type === 14 && !summary?.subagent) inputs.push({ ts, event, payload: row.step_payload });
         if (end > ts) {
           events.push({ ts: end, kind: "work", presence: false, ...(reactionAnchor ? { reactionAnchor: true } : {}) });
         }
-        // Like Codex, the worklog keeps matched text even when the timeline
-        // classifies it as a relay rather than human presence.
-        if (options.collectPrompts && text !== null) prompts.push({ ts, text });
       }
     }, agyUnreadableFiles);
     if (!events.length) continue;
+    const matched = matchHistory(history, id, cwd, inputs);
+    for (const input of inputs) {
+      if (!matched.has(input)) continue;
+      const { ts, event, payload } = input;
+      const text = stringField(protobuf(protobuf(payload)?.get(19)), 2);
+      if (text !== null && isRelayedPrompt(text, options.relayPrefixes ?? [])) {
+        event.relayed = true;
+      } else {
+        event.kind = "prompt";
+        event.presence = true;
+      }
+      // Like Codex, the worklog keeps matched text even for relays.
+      if (options.collectPrompts && text !== null) prompts.push({ ts, text });
+    }
     events.sort((a, b) => a.ts - b.ts);
     scanned.push({ cwd, session: { name: `agy:${path.basename(file)}`, events }, prompts });
   }
@@ -315,12 +326,14 @@ export function collectAgyDoctor(home = AGY_HOME) {
 function countUnmatchedInputs(
   DatabaseSync: DatabaseConstructor, file: string, history: History, id: string, cwd: string | null, unreadable: Set<string>,
 ): number {
-  let unmatched = 0;
+  let count = 0;
+  const inputs: { ts: number }[] = [];
   readDatabase(DatabaseSync, file, (db) => {
-    for (const row of rows(db, "SELECT metadata FROM steps WHERE step_type = 14")) {
+    for (const row of rows(db, "SELECT metadata FROM steps WHERE step_type = 14 ORDER BY idx")) {
+      count++;
       const ts = timestamp(protobuf(row.metadata)?.get(1));
-      if (ts === null || !matchesHistory(history, id, cwd, ts)) unmatched++;
+      if (ts !== null) inputs.push({ ts });
     }
   }, unreadable);
-  return unmatched;
+  return count - matchHistory(history, id, cwd, inputs).size;
 }

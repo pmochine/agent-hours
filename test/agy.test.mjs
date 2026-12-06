@@ -162,6 +162,59 @@ test("agy requires timestamp-matched history for presence and excludes relays an
   });
 });
 
+test("agy counts queued history at the step's delivery time", sqlite, () => {
+  fixture(({ agyHome, cwd, conversation, history, entry, run }) => {
+    const typed = time(1);
+    const delivered = typed + 79000;
+    conversation("queued", [work(time(0)), prompt(delivered, "Queued fixture.")]);
+    history([entry(typed, "queued")]);
+    const [session] = scanAgySessions({}, agyHome, cwd);
+    assert.deepEqual(session.session.events[1], { ts: delivered, kind: "prompt", presence: true });
+    const worklog = json(run(["--project", cwd, "--source", "agy", ...reportRange, "--worklog-json"]));
+    assert.deepEqual(worklog.hours.flatMap((hour) => hour.prompts), ["Queued fixture."]);
+    assert.equal(json(run(["doctor", "--json"])).sources.agy.unmatchedUserInputs, 0);
+  });
+});
+
+test("agy assigns each history line to the earliest step only", sqlite, () => {
+  fixture(({ agyHome, cwd, conversation, history, entry, run }) => {
+    const first = time(0);
+    const second = first + 2000;
+    conversation("one-line", [prompt(second, "Headless fixture."), prompt(first, "Interactive fixture.")]);
+    history([entry(first, undefined)]);
+    const [session] = scanAgySessions({}, agyHome, cwd);
+    assert.deepEqual(session.session.events, [
+      { ts: first, kind: "prompt", presence: true },
+      { ts: second, kind: "work", presence: false },
+    ]);
+    assert.equal(json(run(["doctor", "--json"])).sources.agy.unmatchedUserInputs, 1);
+  });
+});
+
+test("agy does not match slash command history to a headless step", sqlite, () => {
+  fixture(({ agyHome, cwd, conversation, history, entry, run }) => {
+    const typed = time(0);
+    const delivered = typed + 2000;
+    conversation("slash", [prompt(delivered, "Headless fixture.")], { lastInputIndex: -1 });
+    history([{ ...entry(typed, "slash"), type: "slash_command" }]);
+    const [session] = scanAgySessions({}, agyHome, cwd);
+    assert.deepEqual(session.session.events, [{ ts: delivered, kind: "work", presence: false }]);
+    assert.equal(json(run(["doctor", "--json"])).sources.agy.unmatchedUserInputs, 1);
+  });
+});
+
+test("agy does not match queue delays past 30 minutes or extend the ID-less window", sqlite, () => {
+  fixture(({ agyHome, cwd, conversation, history, entry, run }) => {
+    conversation("a-expired", [prompt(time(30) + 1, "Expired history.")]);
+    conversation("b-boundary", [prompt(time(30), "History on the boundary.")]);
+    conversation("c-workspace-only", [prompt(time(40) + 5001, "Workspace match too late.")]);
+    history([entry(time(0), "a-expired"), entry(time(0), "b-boundary"), entry(time(40), undefined)]);
+    const sessions = scanAgySessions({}, agyHome, cwd);
+    assert.deepEqual(sessions.map(({ session }) => session.events[0].kind), ["work", "prompt", "work"]);
+    assert.equal(json(run(["doctor", "--json"])).sources.agy.unmatchedUserInputs, 2);
+  });
+});
+
 test("agy canonicalizes an NFD URI for client assignment and falls back to history", sqlite, () => {
   fixture(({ cwd, history, entry, settings, conversation, run }) => {
     const project = path.join(cwd, "Caf\u00e9");
