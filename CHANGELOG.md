@@ -2,6 +2,14 @@
 
 All notable changes are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.0] - 2026-12-06
+
+### Added
+
+- Antigravity CLI (`agy`) as a third source. `--source agy` reports it alone, and `--source auto` merges it with Claude Code and Codex into one timeline. The adapter reads the local conversation databases in read-only mode with Node's built-in `node:sqlite`. Runtimes without it warn and skip agy.
+- If the interactive history has an entry for an agy input, the input counts as a human prompt. Without an entry, it counts as machine work. Queued prompts match up to 30 minutes after you typed them. Headless runs, subagents, and relayed prompts count as machine work.
+- Worklogs include agy prompts and file writes. Doctor reports agy conversation counts, SQLite availability, and inputs without a history entry.
+
 ## [0.7.1] - 2026-12-04
 
 ### Fixed
