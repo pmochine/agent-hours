@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
  * agent-hours — billable hours from local coding-agent session logs
- * (Claude Code + Codex), including the three-state
+ * (Claude Code + Codex + Antigravity CLI), including the three-state
  * split: direct interaction / supervised / AI-autonomous.
  *
- * Data source: local Claude and Codex JSONL transcripts (retroactive, zero
+ * Data source: local coding-agent session stores (retroactive, zero
  * setup — nothing leaves your machine unless --summarize is requested).
  */
 import { computeClients, HOURLY_CAP_MINUTES, type ClientResult } from "./clients.js";
@@ -39,6 +39,7 @@ import {
 import { unreadableFileCount, compressedSkippedFileCount } from "./jsonl.js";
 import {
   WORKLOG_LLM_TEMPLATE,
+  collectAgyWorklog,
   collectCodexWorklog,
   collectWorklog,
   describeLog,
@@ -56,6 +57,7 @@ import {
   loadCodexSessions,
   scanCodexSessions,
 } from "./sources/codex.js";
+import { AGY_HOME, agySqliteSkipped, agyUnreadableFiles, scanAgySessions } from "./sources/agy.js";
 import {
   RECOMMENDED_RETENTION_DAYS,
   checkRetention,
@@ -88,8 +90,8 @@ Options:
   --project <path|hash>  project to analyze (default: cwd)
   --config <file>        read configuration from this file
   --relay-prefix <text>  exclude relayed prompts with this prefix (repeatable)
-  --source <s>           auto | claude | codex (default: auto — merges all
-                         agents into ONE timeline, no double counting)
+  --source <s>           auto | claude | codex | agy (default: auto — merges
+                         all agents into ONE timeline, no double counting)
   --summarize            refine worklog descriptions via \`claude -p\`
                          (opt-in, the ONLY feature that costs API money)
   --since <date>         start, inclusive (YYYY-MM-DD [HH:MM], local zone)
@@ -111,7 +113,7 @@ Options:
   --tz-offset <h>        fixed offset: quarter-hours from -14 to 14; disables DST
   --pauses               list longest pauses (> cap)
   --top-pauses <n>       how many pauses to list (default: 10)
-  --all-projects         scan projects found in Claude and/or Codex logs
+  --all-projects         scan projects in Claude, Codex, and Antigravity CLI logs
   --set-retention        (with install) set cleanupPeriodDays=365 without asking
   --no-retention         (with install) skip the log-retention check
   -h, --help             this help
@@ -387,11 +389,12 @@ async function main(): Promise<void> {
   const range = { rangeStartMs: sinceMs, rangeEndMs: untilMs };
 
   const source = String(args.source).toLowerCase();
-  if (!["auto", "claude", "codex"].includes(source)) {
-    fail("--source must be auto, claude or codex.");
+  if (!["auto", "claude", "codex", "agy"].includes(source)) {
+    fail("--source must be auto, claude, codex or agy.");
   }
   const wantClaude = source === "auto" || source === "claude";
   const wantCodex = source === "auto" || source === "codex";
+  const wantAgy = source === "auto" || source === "agy";
 
   if (clientsCommand) {
     const projects = loadAllProjectSessions(loadOptions, source);
@@ -425,7 +428,7 @@ async function main(): Promise<void> {
   }
 
   const projectDir = findProjectDir(args.project);
-  // Codex matching needs a real path; a bare Claude hash can't be mapped back.
+  // Codex and agy matching need a real path; a bare Claude hash can't be mapped back.
   const projectPath = resolveProjectPath(args.project);
   const claudeProjectDirs = wantClaude
     ? projectPath
@@ -456,6 +459,10 @@ async function main(): Promise<void> {
   ) {
     sessions.push(...loadCodexSessions(projectPath, loadOptions));
   }
+  const agySessions = wantAgy && projectPath
+    ? scanAgySessions({ ...loadOptions, collectPrompts: args.worklog || args["worklog-json"] }, AGY_HOME, projectPath)
+    : [];
+  sessions.push(...agySessions.map(({ session }) => session));
 
   // A known project can have an empty clipped range after all files are pruned.
   const hasHistory = claudeProjectDirs.length > 0 ||
@@ -467,6 +474,7 @@ async function main(): Promise<void> {
         (wantCodex
           ? `  Codex logs checked:  ${CODEX_SESSIONS_BASE} + ${CODEX_ARCHIVED_SESSIONS_BASE} (cwd match)\n`
           : "") +
+        (wantAgy ? `  agy logs checked:    ${AGY_HOME} (workspace match)\n` : "") +
         `Tip: pass --project <path> or run from the project root.`
     );
   }
@@ -477,8 +485,9 @@ async function main(): Promise<void> {
     events: session.events.filter((event) => event.ts >= sinceMs && event.ts < untilMs),
     creditedMinutes: cappedMinutesInRange(session.events.map((event) => event.ts), cap, sinceMs, untilMs),
   })).filter((session) => session.events.length > 0);
-  const rangeClaudeCount = rangeSessions.filter((session) => !session.name.startsWith("codex:")).length;
-  const codexCount = rangeSessions.length - rangeClaudeCount;
+  const codexCount = rangeSessions.filter((session) => session.name.startsWith("codex:")).length;
+  const agyCount = rangeSessions.filter((session) => session.name.startsWith("agy:")).length;
+  const rangeClaudeCount = rangeSessions.length - codexCount - agyCount;
   const overlapping = detectOverlaps(rangeSessions);
   const openStart = (loadOptions.stats?.prunedFiles ?? 0) > 0;
   const refined = computeRefinedSplit(merged, {
@@ -499,6 +508,7 @@ async function main(): Promise<void> {
       }
     }
     if (wantCodex && projectPath) logs.push(collectCodexWorklog(projectPath, sinceMs, untilMs, timeZone));
+    if (agySessions.length) logs.push(collectAgyWorklog(agySessions, sinceMs, untilMs, timeZone));
     const worklog = mergeWorklogMaps(logs);
     if (args.csv && !args["worklog-json"]) {
       printWorklogCsv(worklog, refined, args["by-day"], lang, args.summarize);
@@ -521,7 +531,9 @@ async function main(): Promise<void> {
   console.log(`Range: ${args.since ?? "beginning"} – ${args.until ?? "now"}`);
   console.log(
     `Sessions in range: ${rangeSessions.length}` +
-      (codexCount > 0 ? ` (claude ${rangeClaudeCount}, codex ${codexCount})` : "")
+      (codexCount || agyCount
+        ? ` (claude ${rangeClaudeCount}, codex ${codexCount}${agyCount ? `, agy ${agyCount}` : ""})`
+        : "")
   );
   if (claudeProjectDirs.length > 1) {
     console.log(`Claude project directories matched (root + descendants): ${claudeProjectDirs.length}`);
@@ -1081,8 +1093,8 @@ function loadAllProjectSessions(loadOptions: TimelineLoadOptions, source: string
     }
   }
 
-  if (wantCodex) {
-    for (const scanned of scanCodexSessions(loadOptions)) {
+  const addPathSessions = (scans: { cwd: string; session: NamedSession }[]): void => {
+    for (const scanned of scans) {
       const cwd = canonicalProjectPath(scanned.cwd);
       const key = `path:${cwd}`;
       const existing = projects.get(key) ?? { project: cwd, sessions: [] };
@@ -1091,7 +1103,9 @@ function loadAllProjectSessions(loadOptions: TimelineLoadOptions, source: string
       existing.sessions.push(scanned.session);
       projects.set(key, existing);
     }
-  }
+  };
+  if (wantCodex) addPathSessions(scanCodexSessions(loadOptions));
+  if (source === "auto" || source === "agy") addPathSessions(scanAgySessions(loadOptions));
 
   return projects;
 }
@@ -1203,6 +1217,8 @@ function runAllProjects(
 
 process.on("exit", () => {
   if (compressedSkippedFileCount > 0) console.error(`warning: ${compressedSkippedFileCount} compressed Codex logs were skipped; reading *.jsonl.zst needs Node >= 22.15`);
-  if (!doctorCommand && unreadableFileCount > 0) console.error(`warning: ${unreadableFileCount} log files could not be read`);
+  if (agySqliteSkipped) console.error("warning: agy conversations were skipped; reading them needs Node.js with node:sqlite enabled");
+  const unreadable = unreadableFileCount + agyUnreadableFiles.size;
+  if (!doctorCommand && unreadable > 0) console.error(`warning: ${unreadable} log files could not be read`);
 });
 main().catch((e) => fail((e as Error).message));

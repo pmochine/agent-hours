@@ -12,7 +12,7 @@ import * as os from "node:os";
 
 export const SKILL_MD = `---
 name: agent-hours
-description: Billable hours and worklog from coding-agent session logs (Claude Code + Codex, merged). Use when the user asks "how many hours", "what did I work on", "time tracking", "billing", "invoice summary", "Stunden", "woran habe ich gearbeitet", "Arbeitszeit", "Abrechnung", or wants a per-hour/per-day work summary for a period.
+description: Billable hours and worklog from coding-agent session logs (Claude Code, Codex, and Antigravity CLI, merged). Use when the user asks "how many hours", "what did I work on", "time tracking", "billing", "invoice summary", "Stunden", "woran habe ich gearbeitet", "Arbeitszeit", "Abrechnung", or wants a per-hour/per-day work summary for a period.
 ---
 
 # agent-hours
@@ -66,11 +66,16 @@ agent-hours doctor                         # source, retention, and schema diagn
   schema names, source directories, binary versions, retention status, and the
   default config path, existence, validity, and counts. It never prints prompts,
   log content, client names, or project paths from the config.
-- \`--source auto\` merges Claude Code + Codex into ONE timeline; parallel
-  agents and agent-launched agents do not double-count wall-clock time.
+- \`--source auto\` merges Claude Code, Codex, and Antigravity CLI into ONE
+  timeline; parallel agents and agent-launched agents do not double-count
+  wall-clock time. Use \`--source agy\` to report only Antigravity CLI.
 - Codex reads both active \`sessions\` and \`archived_sessions\` from
   \`CODEX_HOME\` (default \`~/.codex\`) and deduplicates thread IDs and
   continuation segments.
+- Antigravity CLI reads local conversations and their WALs from \`AGY_HOME\`
+  (default \`~/.gemini/antigravity-cli\`) with Node’s built-in \`node:sqlite\`.
+  Only inputs matched to interactive history can count as human prompts.
+  Headless and subagent steps contribute agent work, not human presence.
 - Voice input, question replies, and Claude AskUserQuestion answers count as
   human input. Away summaries and thread settings do not add timing events.
 - External edited-file notices prove presence only if no other session,

@@ -108,7 +108,7 @@ npx agent-hours --csv --lang de            # German CSV headers
 npx agent-hours --json                     # machine-readable, full split
 npx agent-hours --since 2026-06-08 --until 2026-06-12
 npx agent-hours --project <path|hash>      # project path or Claude project hash
-npx agent-hours --source claude|codex|auto # default auto: merge all agents
+npx agent-hours --source auto|claude|codex|agy # default auto: merge all agents
 npx agent-hours --all-projects --source auto --split
 
 # tuning & debugging
@@ -121,7 +121,7 @@ npx agent-hours --pauses                   # longest gaps > cap
 npx agent-hours --pauses --top-pauses <n>  # number of pauses to list
 ```
 
-When hours look wrong or after an agent update, run `agent-hours doctor`. It reports source sizes, retention risk, unfamiliar record kinds, and possible passive records without printing prompts, log content, or project paths. The read-only canary checks files modified in the last 14 days, stops at 400 MB, and exits successfully even with warnings.
+When hours look wrong or after an agent update, run `agent-hours doctor`. It reports source sizes, retention risk, unfamiliar record kinds, and possible passive records without printing prompts, log content, or project paths. The read-only JSONL canary checks files modified in the last 14 days, stops at 400 MB, and exits successfully even with warnings.
 
 ## Configuration
 
@@ -170,11 +170,14 @@ Classification details verified against current and legacy logs: scheduled-task,
 |---|---|---|
 | Claude Code | ✅ | `~/.claude/projects/<hash>/*.jsonl` + `<session>/subagents/` |
 | Codex CLI | ✅ | `$CODEX_HOME/sessions/` + `$CODEX_HOME/archived_sessions/` (`*.jsonl` and `*.jsonl.zst`, recursively; default home: `~/.codex`, matched via `cwd`, deduplicated by session ID and continuation segment) |
+| Antigravity CLI (`agy`) | ✅ | `$AGY_HOME/conversations/*.db` and their WALs, plus `conversation_summaries.db` and `history.jsonl` (default home: `~/.gemini/antigravity-cli`) |
 | Gemini CLI, opencode, Cursor, Aider | planned | see adapter notes below |
 
 Adapter contract: `{ts, kind: prompt|work, presence, reactionAnchor, editedPath?, agentEdits?, relayed?}` events in `src/sources/`, plus worklog extraction in `src/worklog.ts` and wiring in `src/cli.ts`. The Claude Code adapter currently lives in `src/core.ts`; adapters return events inside `NamedSession[]`, and merging attaches session identity. PRs welcome.
 
-Sessions started in subdirectories of the project are included for both Claude and Codex. `--all-projects` groups Claude files by their own canonical `cwd`, with subagents following their parent; files without `cwd` are grouped under their log directory. Claude workflow subagents below `subagents/workflows/wf_*/` count as machine work. Codex long threads can span continuation files (`history_base`); unique segments merge using the base thread’s classification, and archived copies count once.
+Sessions started in subdirectories of the project are included for all three sources. `--all-projects` groups Claude files by their own canonical `cwd`, with subagents following their parent; files without `cwd` are grouped under their log directory. Claude workflow subagents below `subagents/workflows/wf_*/` count as machine work. Codex long threads can span continuation files (`history_base`); unique segments merge using the base thread’s classification, and archived copies count once.
+
+Antigravity CLI databases are read in read-only mode with Node’s built-in `node:sqlite`. If it is unavailable, reports warn and skip agy. Project matching uses the first workspace URI, decoded and canonicalized, or the workspace from a history entry for the conversation. Conversations with neither workspace are skipped. A user-input step counts as a prompt only when an interactive history entry for that conversation (or a first entry for the same workspace) is within five seconds. Headless, unmatched, relayed, and subagent inputs count as work without presence. Worklogs include history-matched prompts and recorded file writes or edits. Doctor reports agy conversation counts, database and WAL bytes, SQLite availability, and counts of unmatched steps and missing workspaces.
 
 Plain JSONL logs are read as streams, so large transcripts do not need to fit in memory. Compressed Codex rollouts (`*.jsonl.zst`) are decompressed in memory and require Node >= 22.15; older Node versions warn and skip them. Metadata reads and the doctor canary use growing compressed prefixes and count their read budgets in decompressed bytes. `--since` skips event bodies in files whose modification times predate its context window, speeding up recent reports; old Codex base metadata is still read to classify continuations. After pruning, the first loaded prompt gets a window from the first loaded event: the direct-interaction tail and reaction weight remain exact, while the proportional supervised share of a window that began in a pruned file can differ. Doctor flags schema drift and unreadable or unsupported files before you rely on a report.
 
@@ -184,6 +187,7 @@ Everything works retroactively — **as long as the logs are still on disk**:
 
 - **Claude Code** prunes old transcripts after `cleanupPeriodDays` (default: **30 days**). For billing you almost certainly want more. `npx agent-hours install` checks this for you and offers to raise it to 365 days (or set it yourself in `~/.claude/settings.json`: `{"cleanupPeriodDays": 365}`). Do it *before* you need last quarter's hours — once a transcript is pruned, it's gone.
 - **Codex CLI** sessions can be active or archived. `agent-hours` reads plain and zstd-compressed JSONL rollouts in both locations as long as the files are still present on disk.
+- **Antigravity CLI** 1.5.25 shows no automatic cleanup setting. `agy conversations clean` and `agy conversations compact` are manual. The effect of compact on step data is untested.
 
 The `install` command never changes your settings silently: in an interactive terminal it asks first; when an agent runs it, it only prints the recommendation. Use `--set-retention` to apply it non-interactively or `--no-retention` to skip the check.
 

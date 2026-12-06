@@ -6,6 +6,7 @@ import * as os from "node:os";
 import { spawnSync } from "node:child_process";
 import { PROJECTS_BASE, classifyRecord, isClaudeSubagentFile } from "./core.js";
 import { CODEX_HOME, defaultCodexSessionDirs, codexHumanInput, classifyCodexSessionMeta } from "./sources/codex.js";
+import { collectAgyDoctor } from "./sources/agy.js";
 import { checkRetention } from "./install.js";
 import { forEachJsonlRecord, unreadableFileCount, supportsZstd } from "./jsonl.js";
 import {
@@ -103,6 +104,7 @@ export function collectDoctor(now = Date.now()) {
     codexHome: displayPath(CODEX_HOME),
     codexSessions: inventory(sessionsDir, "codex"),
     codexArchivedSessions: inventory(archivedDir, "codex"),
+    agy: collectAgyDoctor(),
     versions: { claude: binaryVersion("claude"), codex: binaryVersion("codex") },
   };
   const cleanupPeriodDays = checkRetention().current ?? 30;
@@ -196,6 +198,8 @@ export function collectDoctor(now = Date.now()) {
     (unsupported.has("*.jsonl.zst") ? " Reading *.jsonl.zst needs Node >= 22.15." : ""));
   if (unreadableFiles) warnings.push("The streaming reader could not read files.");
   if (inventoryFailures) warnings.push("Some source entries could not be inspected.");
+  if (sources.agy.conversations && !sources.agy.sqliteAvailable) warnings.push("agy conversations not read: Node.js with node:sqlite enabled is required.");
+  if (sources.agy.unreadableFiles) warnings.push("Some agy source entries could not be read.");
   return { config, sources, retention, scan, structure, passiveCandidates: counted(passive).slice(0, 5), warnings,
     status: warnings.length ? `doctor: ${warnings.length} warnings` : "doctor: OK" };
 }
@@ -206,6 +210,8 @@ export function formatDoctor(report: ReturnType<typeof collectDoctor>): string {
     lines.push(`  ${name}: ${source.directory}; exists=${source.exists}; ${source.projectDirectories === undefined ? "" : `${source.projectDirectories} project directories; `}${source.files} files; ${source.bytes} bytes`);
   }
   lines.push(`  CODEX_HOME: ${report.sources.codexHome}`);
+  const agy = report.sources.agy;
+  lines.push(`  agy: exists=${agy.exists}; ${agy.conversations} conversations; ${agy.bytes} bytes; node:sqlite=${agy.sqliteAvailable ? "available" : "unavailable"}; user-input steps without a history match=${agy.unmatchedUserInputs ?? "not scanned"}; conversations without a workspace=${agy.missingWorkspace ?? "not scanned"}`);
   lines.push(`  Versions: claude=${report.sources.versions.claude ?? "unavailable"}; codex=${report.sources.versions.codex ?? "unavailable"}`);
   lines.push(`Retention: cleanupPeriodDays=${report.retention.cleanupPeriodDays}; oldest Claude file=${report.retention.oldestAgeDays?.toFixed(1) ?? "none"} days (mtime)`);
   lines.push(`Schema canary: scanned ${report.scan.filesScanned}/${report.scan.recentFiles} files; ${report.scan.bytesRead} bytes read; last ${report.scan.days} days; first ${report.scan.fileReadLimitBytes} bytes per file; ${report.scan.sampledFiles} sampled files${report.scan.limited ? "; stopped at 400 MB limit (partial scan)" : ""}`);

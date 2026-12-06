@@ -1,7 +1,7 @@
 /**
  * Hourly worklog extraction — deterministic, no LLM calls (hard constraint:
  * the CLI never spends API money). Pulls billing-relevant evidence per hour
- * from the JSONLs: typed prompts, edited files, commands, commits, and the
+ * from local session stores: typed prompts, edited files, commands, commits, and the
  * away_summary texts Claude Code itself wrote (free LLM summaries!).
  */
 import { agentEditedFiles, parseArguments } from "./edits.js";
@@ -21,6 +21,7 @@ import {
   codexHumanInput,
   type CodexSessionBase,
 } from "./sources/codex.js";
+import type { ScannedAgySession } from "./sources/agy.js";
 
 export interface HourLog {
   prompts: string[];
@@ -254,6 +255,36 @@ export function collectCodexWorklog(
         }
       }
     });
+  }
+  return hours;
+}
+
+/** Reuse the timeline's history matches and measured file-writing tool calls. */
+export function collectAgyWorklog(
+  sessions: ScannedAgySession[],
+  sinceMs: number,
+  untilMs: number,
+  timeZone: TimeZoneSpec,
+): Map<string, HourLog> {
+  const hours = new Map<string, HourLog>();
+  const bucket = (ts: number): HourLog => {
+    const key = hourKey(ts, timeZone);
+    let b = hours.get(key);
+    if (!b) {
+      b = emptyHourLog();
+      hours.set(key, b);
+    }
+    return b;
+  };
+  for (const { session, prompts } of sessions) {
+    for (const { ts, text } of prompts) {
+      if (ts >= sinceMs && ts < untilMs) bucket(ts).prompts.push(excerpt(text));
+    }
+    for (const { ts, agentEdits } of session.events) {
+      if (agentEdits && ts >= sinceMs && ts < untilMs) {
+        for (const file of agentEdits) bucket(ts).filesEdited.add(file);
+      }
+    }
   }
   return hours;
 }
