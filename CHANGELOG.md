@@ -8,6 +8,7 @@ All notable changes are documented here, following [Keep a Changelog](https://ke
 
 - Count `claude -p` sessions as machine work. Each prompt left an enqueue record that counted as a human message typed mid-turn, so scripts and agents added up to ten minutes of attention per run. Past reports can show fewer attention hours. Total time does not change.
 - Count messages that agents send through T3 Code as machine work, in Claude and Codex sessions, without configuration. Typed T3 Code messages stay human, but their enqueue no longer proves mid-turn presence. An interrupt in a T3 Code session counts as human only after a typed message.
+- Count scheduled tasks that wait in the queue of an interactive Claude session as machine work. The later delivery was already ignored, but the enqueue before it still counted as a message typed mid-turn. A session with recurring wake-ups could gain up to ten minutes of attention per wake-up.
 - Leave these machine prompts out of worklogs.
 
 ### Added

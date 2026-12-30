@@ -15,6 +15,7 @@ import {
   classifyRecord,
   claudePromptText,
   claudeSessionOrigin,
+  enqueueLedger,
   promptSender,
   type TimelineLoadOptions,
   type TimeZoneSpec,
@@ -89,7 +90,10 @@ export function collectWorklog(
   for (const file of claudeProjectFiles(projectDir, projectPath, includeDescendants, { pruneBeforeMs: sinceMs })) {
     const isSubagent = isClaudeSubagentFile(file, projectDir);
     const origin = isSubagent ? "headless" : claudeSessionOrigin(file);
+    const ledger = enqueueLedger();
     forEachJsonlRecord(file, (r) => {
+      // Before the range check: a delivery after the range still names its source.
+      ledger.settle(r);
       const tsStr = r["timestamp"];
       if (typeof tsStr !== "string") return;
       const ts = Date.parse(tsStr);
@@ -142,7 +146,10 @@ export function collectWorklog(
           typeof r["content"] === "string" &&
           !isMachineGeneratedText(r["content"] as string)
         ) {
-          bucket(ts).prompts.push(excerpt(r["content"] as string));
+          const prompts = bucket(ts).prompts;
+          const topic = excerpt(r["content"] as string);
+          prompts.push(topic);
+          ledger.add(r, () => { prompts.splice(prompts.indexOf(topic), 1); });
         }
         if (type === "system" && r["subtype"] === "away_summary" && typeof r["content"] === "string") {
           bucket(ts).awaySummaries.push(excerpt(r["content"] as string, 200));

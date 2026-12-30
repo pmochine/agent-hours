@@ -138,3 +138,21 @@ test("config validates human relay prefixes and rejects overlap", () => withDir(
   assert.throws(() => load({ humanRelayPrefixes: [" x"] }), /humanRelayPrefixes must not start with whitespace/);
   assert.throws(() => load({ relayPrefixes: ["[human"], humanRelayPrefixes: ["[human]"] }), /must not overlap/);
 }));
+
+test("scheduled tasks queued in an interactive session are machine work", () => withDir((dir) => {
+  const enqueue = (minute, content) => ({ type: "queue-operation", operation: "enqueue", content, timestamp: at(minute) });
+  const deliver = (minute, content, promptSource) => ({ type: "user", entrypoint: "cli", cwd, timestamp: at(minute), promptSource,
+    ...(promptSource === "system" ? { isMeta: true, turnOrigin: "scheduled" } : {}), message: { role: "user", content } });
+  const { events, prompts, topics, split } = claude(dir, [[
+    enqueue(0, "Hourly check."), deliver(1, "Hourly check.", "system"),
+    enqueue(5, "Also fix the title."), deliver(6, "Also fix the title.", "queued"),
+    // The same text once scheduled and once typed settles in queue order.
+    enqueue(8, "Hourly check."), enqueue(9, "Hourly check."), deliver(10, "Hourly check.", "system"), deliver(11, "Hourly check.", "queued"),
+    enqueue(12, "Never delivered."),
+  ]]);
+  assert.equal(events.length, 9);
+  assert.deepEqual(prompts.map((e) => new Date(e.ts).toISOString()), [at(5), at(9), at(12)]);
+  assert.ok(prompts.every((e) => e.midTurn));
+  assert.deepEqual(topics, ["Also fix the title.", "Hourly check.", "Never delivered."]);
+  assert.equal(split.totalMinutes, 12);
+}));

@@ -381,6 +381,28 @@ export function claudePromptText(record: Record<string, unknown>): string | null
     .map((item) => item.text).join("\n") : null;
 }
 
+/**
+ * A scheduled task enters the queue like a typed message. Only the record that
+ * delivers it later names its source, so each enqueue stays revocable until a
+ * delivery with the same text arrives. Equal texts settle in queue order.
+ */
+export function enqueueLedger(): { add(record: Record<string, unknown>, revoke: () => void): void; settle(record: Record<string, unknown>): void } {
+  const pending = new Map<string, (() => void)[]>();
+  return {
+    add(record, revoke) {
+      const text = claudePromptText(record)?.trim();
+      if (text) pending.set(text, [...(pending.get(text) ?? []), revoke]);
+    },
+    settle(record) {
+      const source = record["promptSource"];
+      if (pending.size === 0 || record["type"] !== "user" || (source !== "system" && source !== "queued")) return;
+      const text = claudePromptText(record)?.trim();
+      const revoke = text ? pending.get(text)?.shift() : undefined;
+      if (source === "system") revoke?.();
+    },
+  };
+}
+
 /** Convenience wrapper: just the kind. */
 export function classifyKind(record: unknown): EventKind {
   return classifyRecord(record).kind;
@@ -405,6 +427,7 @@ export function loadSessionEvents(
   let cwd = cwdFromJsonl(jsonlPath) ?? projectPath;
   const origin = forceWork ? "headless" : claudeSessionOrigin(jsonlPath);
   let humanSeen = false;
+  const ledger = enqueueLedger();
   forEachJsonlRecord(jsonlPath, (record) => {
     if (typeof record["cwd"] === "string") cwd = record["cwd"];
     const tsStr = record["timestamp"];
@@ -422,6 +445,7 @@ export function loadSessionEvents(
     if (forceWork) {
       events.push({ ts, kind: "work", presence: false, reactionAnchor, ...edits });
     } else {
+      ledger.settle(record);
       const c = classifyRecord(record);
       const promptText = c.kind === "prompt" ? claudePromptText(record) : null;
       const sender = promptText === null ? null : promptSender(promptText, origin, options);
@@ -440,7 +464,13 @@ export function loadSessionEvents(
       // does not prove that the agent was working while the person typed.
       const midTurn = c.kind === "prompt" && record["type"] === "queue-operation" && origin === "interactive";
       const via = c.kind !== "prompt" || origin === "interactive" ? undefined : origin === "t3" ? "t3" as const : "human-relay" as const;
-      events.push({ ts, kind: c.kind, presence: c.presence, reactionAnchor, ...edits, ...(midTurn ? { midTurn: true } : {}), ...(via ? { via } : {}) });
+      const event: SessionEvent = { ts, kind: c.kind, presence: c.presence, reactionAnchor, ...edits, ...(midTurn ? { midTurn: true } : {}), ...(via ? { via } : {}) };
+      events.push(event);
+      if (midTurn) ledger.add(record, () => {
+        event.kind = "work";
+        event.presence = false;
+        delete event.midTurn;
+      });
     }
   });
   events.sort((a, b) => a.ts - b.ts);
