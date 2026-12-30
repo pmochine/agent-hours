@@ -94,11 +94,13 @@ test("T3 Code messages from agents are machine work and typed ones stay human", 
   assert.equal(split.attentionMinutes, 6);
 }));
 
-test("a T3 Code interrupt is human only after a typed message", () => withDir((dir) => {
+test("a T3 Code interrupt is human only right after a typed message", () => withDir((dir) => {
   const agentOnly = [...claudeTurn("t3-code", 0, THREAD), interrupt("t3-code", 2)];
   assert.equal(claude(path.join(dir, "a"), [agentOnly]).prompts.length, 0);
   const typed = [...claudeTurn("t3-code", 0, "Start the fixture."), interrupt("t3-code", 2)];
   assert.equal(claude(path.join(dir, "b"), [typed]).prompts.length, 2);
+  const later = [...claudeTurn("t3-code", 0, "Start the fixture."), ...claudeTurn("t3-code", 5, THREAD), interrupt("t3-code", 7)];
+  assert.equal(claude(path.join(dir, "c"), [later]).prompts.length, 1);
 }));
 
 test("T3 markers outside T3 Code sessions stay human", () => withDir((dir) => {
@@ -155,4 +157,52 @@ test("scheduled tasks queued in an interactive session are machine work", () => 
   assert.ok(prompts.every((e) => e.midTurn));
   assert.deepEqual(topics, ["Also fix the title.", "Hourly check.", "Never delivered."]);
   assert.equal(split.totalMinutes, 12);
+}));
+
+test("an enqueue without text takes sender and topic from its delivery", () => withDir((dir) => {
+  const enqueue = (minute) => ({ type: "queue-operation", operation: "enqueue", timestamp: at(minute) });
+  const deliver = (minute, content, fields) => ({ type: "user", entrypoint: "cli", cwd, timestamp: at(minute), message: { role: "user", content }, ...fields });
+  const { events, prompts, topics } = claude(path.join(dir, "cli"), [[
+    enqueue(0), deliver(1, "Hourly check.", { promptSource: "system", isMeta: true, turnOrigin: "scheduled" }),
+    enqueue(2), deliver(3, "Fix the title.", { promptSource: "queued", origin: { kind: "human" } }),
+    enqueue(4), { type: "attachment", timestamp: at(5), attachment: { type: "queued_command", prompt: "Fix the footer.", origin: { kind: "human" } } },
+    enqueue(6), deliver(7, "[orch] Continue.", { promptSource: "queued", origin: { kind: "human" } }),
+  ]], { relayPrefixes: ["[orch]"] });
+  assert.equal(events.length, 8);
+  assert.deepEqual(prompts.map((e) => new Date(e.ts).toISOString()), [at(2), at(4)]);
+  assert.ok(prompts.every((e) => e.presence && e.midTurn));
+  assert.equal(events.filter((e) => e.relayed).length, 1);
+  assert.deepEqual(topics, ["Fix the title.", "Fix the footer.", "[orch] Continue."]);
+  const t3 = claude(path.join(dir, "t3"), [[
+    enqueue(0), deliver(0, THREAD, { promptSource: "sdk", entrypoint: "t3-code" }),
+    enqueue(5), deliver(5, "Start the fixture.", { promptSource: "sdk", entrypoint: "t3-code" }),
+  ]]);
+  assert.equal(t3.prompts.length, 1);
+  assert.equal(t3.prompts[0].midTurn, undefined);
+  assert.deepEqual(t3.topics, ["Start the fixture."]);
+}));
+
+test("an attachment settles its own enqueue before a scheduled task with the same text", () => withDir((dir) => {
+  const enqueue = (minute) => ({ type: "queue-operation", operation: "enqueue", content: "Continue.", timestamp: at(minute) });
+  const { prompts, topics } = claude(dir, [[
+    enqueue(0), { type: "attachment", timestamp: at(1), attachment: { type: "queued_command", prompt: "Continue.", origin: { kind: "human" } } },
+    enqueue(5), { type: "user", entrypoint: "cli", cwd, timestamp: at(6), promptSource: "system", isMeta: true, message: { role: "user", content: "Continue." } },
+  ]]);
+  assert.deepEqual(prompts.map((e) => new Date(e.ts).toISOString()), [at(0)]);
+  assert.deepEqual(topics, ["Continue."]);
+}));
+
+test("typed prompts stay human in a file that a headless run started", () => withDir((dir) => {
+  const typed = { type: "user", promptSource: "typed", entrypoint: "cli", cwd, timestamp: at(5), message: { role: "user", content: "Fix the title." } };
+  const { prompts, topics } = claude(dir, [[...claudeTurn("sdk-cli", 0, "Heartbeat."), typed]]);
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(topics, ["Fix the title."]);
+}));
+
+test("the worklog settles queue order across the range start", () => withDir((dir) => {
+  const enqueue = (minute) => ({ type: "queue-operation", operation: "enqueue", content: "Hourly check.", timestamp: at(minute) });
+  const deliver = (minute, promptSource) => ({ type: "user", entrypoint: "cli", cwd, timestamp: at(minute), promptSource, message: { role: "user", content: "Hourly check." } });
+  claude(dir, [[enqueue(0), enqueue(10), deliver(11, "system"), deliver(12, "queued")]]);
+  const log = collectWorklog(path.join(dir, projectToHash(cwd)), Date.parse(at(5)), Infinity, "UTC");
+  assert.deepEqual([...log.values()].flatMap((h) => h.prompts), ["Hourly check."]);
 }));

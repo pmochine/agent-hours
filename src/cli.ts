@@ -403,6 +403,8 @@ async function main(): Promise<void> {
       capMinutes: cap, promptCapMinutes: promptCap, timeZone, ...range,
       openStart: (loadOptions.stats?.prunedFiles ?? 0) > 0,
     });
+    // Counts cover every project, so a report for one client omits them.
+    const t3Prompts = args.client === undefined ? t3PromptsOf(projects.values(), sinceMs, untilMs) : { human: 0, agent: 0 };
     const clients = report.clients.filter((client) => args.client === undefined || client.name === args.client);
     if (args.json) {
       console.log(JSON.stringify({
@@ -410,7 +412,7 @@ async function main(): Promise<void> {
         capMinutes: cap, promptCapMinutes: promptCap, hourlyCapMinutes: HOURLY_CAP_MINUTES,
         timeZone: typeof timeZone === "string" ? timeZone : null,
         tzOffsetHours: typeof timeZone === "number" ? timeZone : null,
-        source, relayPrefixes, clients: clients.map((client) => clientJson(client, args.client !== undefined)),
+        source, relayPrefixes, ...(t3Prompts.human + t3Prompts.agent > 0 ? { t3Prompts } : {}), clients: clients.map((client) => clientJson(client, args.client !== undefined)),
         ...(args.client === undefined ? { unassigned: report.unassigned.map((project) => ({ project: project.project, attentionHours: roundedHours(project.attentionMinutes) })) } : {}),
       }, null, 2));
     } else {
@@ -419,6 +421,7 @@ async function main(): Promise<void> {
       if (!args.csv && args.client === undefined && report.unassigned.length) {
         console.log(`Unassigned: ${report.unassigned.length} projects, ${fmtH(report.unassigned.reduce((sum, project) => sum + project.attentionMinutes, 0))} h attention (use --json to list them).`);
       }
+      if (!args.csv) printT3Prompts(t3Prompts);
     }
     return;
   }
@@ -540,10 +543,10 @@ async function main(): Promise<void> {
     console.log(`Claude project directories matched (root + descendants): ${claudeProjectDirs.length}`);
   }
   console.log(`Total events: ${inRange.length.toLocaleString("en-US")}`);
-  const relayedPrompts = inRange.filter((event) => event.relayed).length;
+  const relayedPrompts = inRange.filter((event) => event.relayed && event.via !== "t3").length;
   if (relayedPrompts > 0) console.log(`Relayed prompts (not counted as human input): ${relayedPrompts}`);
   const { t3Prompts, humanRelayedPrompts } = promptOrigins(inRange);
-  if (t3Prompts.human + t3Prompts.agent > 0) console.log(`T3 Code messages: ${t3Prompts.human} counted as human, ${t3Prompts.agent} as agent`);
+  printT3Prompts(t3Prompts);
   if (humanRelayedPrompts > 0) console.log(`Human messages relayed to headless runs: ${humanRelayedPrompts}`);
   console.log();
   console.log("Activity at different idle caps:");
@@ -931,8 +934,25 @@ function printWorklog(
   }
 }
 
+type T3Prompts = { human: number; agent: number };
+
+function printT3Prompts({ human, agent }: T3Prompts): void {
+  if (human + agent > 0) console.log(`T3 Code messages: ${human} counted as human, ${agent} as agent`);
+}
+
+/** T3 Code counts across projects, so billing views reveal a changed marker too. */
+function t3PromptsOf(projects: Iterable<{ sessions: NamedSession[] }>, sinceMs: number, untilMs: number): T3Prompts {
+  const total = { human: 0, agent: 0 };
+  for (const { sessions } of projects) for (const { events } of sessions) {
+    const { human, agent } = promptOrigins(events.filter((event) => event.ts >= sinceMs && event.ts < untilMs)).t3Prompts;
+    total.human += human;
+    total.agent += agent;
+  }
+  return total;
+}
+
 /** Message counts that let a person spot a wrong T3 Code or relay classification. */
-function promptOrigins(events: SessionEvent[]): { t3Prompts: { human: number; agent: number }; humanRelayedPrompts: number } {
+function promptOrigins(events: SessionEvent[]): { t3Prompts: T3Prompts; humanRelayedPrompts: number } {
   const t3 = events.filter((event) => event.via === "t3");
   const human = t3.filter((event) => event.kind === "prompt").length;
   return {
@@ -981,7 +1001,7 @@ function printJson(
       {
         projectDir,
         relayPrefixes,
-        relayedPrompts: merged.filter((event) => event.relayed && event.ts >= sinceMs && event.ts < untilMs).length,
+        relayedPrompts: merged.filter((event) => event.relayed && event.via !== "t3" && event.ts >= sinceMs && event.ts < untilMs).length,
         ...promptOrigins(merged.filter((event) => event.ts >= sinceMs && event.ts < untilMs)),
         since: args.since ?? null,
         until: args.until ?? null,
@@ -1147,6 +1167,7 @@ function runAllProjects(
   const projects = loadAllProjectSessions(loadOptions, source);
 
   const openStart = (loadOptions.stats?.prunedFiles ?? 0) > 0;
+  const t3Prompts = t3PromptsOf(projects.values(), sinceMs, untilMs);
   const rows: Row[] = [];
   const allSessions: NamedSession[] = [];
   for (const { project, sessions } of projects.values()) {
@@ -1189,6 +1210,7 @@ function runAllProjects(
           promptCapMinutes: promptCap,
           source,
           relayPrefixes: loadOptions.relayPrefixes ?? [],
+          ...(t3Prompts.human + t3Prompts.agent > 0 ? { t3Prompts } : {}),
           timeZone: typeof timeZone === "string" ? timeZone : null,
           tzOffsetHours: typeof timeZone === "number" ? timeZone : null,
           totalHours: +(grand.totalMinutes / 60).toFixed(2),
@@ -1228,6 +1250,7 @@ function runAllProjects(
   });
   console.log();
   console.log(`  ${rows.length} projects, ${fmtH(grand.totalMinutes)} h merged wall-clock activity.`);
+  printT3Prompts(t3Prompts);
 }
 
 process.on("exit", () => {

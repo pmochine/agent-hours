@@ -159,7 +159,7 @@ export function claudeSessionOrigin(file: string): SessionOrigin {
     if (entrypoint === "sdk-cli") origin = "headless";
     else if (entrypoint === "t3-code") origin = "t3";
     return false;
-  }, { chunkSize: 64 * 1024 });
+  }, { maxLines: 2000, chunkSize: 64 * 1024 });
   if (stat) originCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, origin });
   return origin;
 }
@@ -381,24 +381,62 @@ export function claudePromptText(record: Record<string, unknown>): string | null
     .map((item) => item.text).join("\n") : null;
 }
 
+/** Text and sender of a record that delivers a queued message, or null. */
+function queuedDelivery(record: Record<string, unknown>, origin: SessionOrigin): { text: string; human: boolean } | null {
+  const originKind = (holder: Record<string, unknown>): unknown => (holder["origin"] as Record<string, unknown> | undefined)?.["kind"];
+  if (record["type"] === "attachment") {
+    const attachment = record["attachment"] as Record<string, unknown> | undefined;
+    if (attachment?.["type"] !== "queued_command") return null;
+    const text = claudePromptText({ message: { content: attachment["prompt"] } })?.trim();
+    return text ? { text, human: originKind(attachment) === "human" } : null;
+  }
+  const source = record["promptSource"];
+  const sdk = source === "sdk" && origin !== "interactive";
+  if (record["type"] !== "user" || (source !== "system" && source !== "queued" && !sdk)) return null;
+  const text = claudePromptText(record)?.trim();
+  return text ? { text, human: sdk || (source === "queued" && (originKind(record) === "human" || record["turnOrigin"] === "human")) } : null;
+}
+
+export interface QueuedPrompt {
+  /** The enqueue looked human, but its delivery names a system source. */
+  revoke(): void;
+  /** The enqueue had no text, and its delivery names a person. */
+  grant(text: string): void;
+}
+
 /**
- * A scheduled task enters the queue like a typed message. Only the record that
- * delivers it later names its source, so each enqueue stays revocable until a
- * delivery with the same text arrives. Equal texts settle in queue order.
+ * A scheduled task enters the queue like a typed message, and newer Claude
+ * versions omit the text of some enqueues. Only the later delivery names the
+ * source and always has the text, so each enqueue stays open until then. Equal
+ * texts, and enqueues without text, settle in queue order.
  */
-export function enqueueLedger(): { add(record: Record<string, unknown>, revoke: () => void): void; settle(record: Record<string, unknown>): void } {
-  const pending = new Map<string, (() => void)[]>();
+export function enqueueLedger(origin: SessionOrigin): {
+  add(record: Record<string, unknown>, prompt: QueuedPrompt): void;
+  settle(record: Record<string, unknown>): void;
+} {
+  const byText = new Map<string, QueuedPrompt[]>();
+  const withoutText: QueuedPrompt[] = [];
   return {
-    add(record, revoke) {
+    add(record, prompt) {
       const text = claudePromptText(record)?.trim();
-      if (text) pending.set(text, [...(pending.get(text) ?? []), revoke]);
+      if (!text) { withoutText.push(prompt); return; }
+      const same = byText.get(text);
+      if (same) same.push(prompt);
+      else byText.set(text, [prompt]);
     },
     settle(record) {
-      const source = record["promptSource"];
-      if (pending.size === 0 || record["type"] !== "user" || (source !== "system" && source !== "queued")) return;
-      const text = claudePromptText(record)?.trim();
-      const revoke = text ? pending.get(text)?.shift() : undefined;
-      if (source === "system") revoke?.();
+      if (byText.size === 0 && withoutText.length === 0) return;
+      const delivery = queuedDelivery(record, origin);
+      if (!delivery) return;
+      const same = byText.get(delivery.text);
+      if (same) {
+        const prompt = same.shift();
+        if (same.length === 0) byText.delete(delivery.text);
+        if (record["promptSource"] === "system") prompt?.revoke();
+        return;
+      }
+      const prompt = withoutText.shift();
+      if (delivery.human && !isMachineGeneratedText(delivery.text)) prompt?.grant(delivery.text);
     },
   };
 }
@@ -426,8 +464,8 @@ export function loadSessionEvents(
   const events: SessionEvent[] = [];
   let cwd = cwdFromJsonl(jsonlPath) ?? projectPath;
   const origin = forceWork ? "headless" : claudeSessionOrigin(jsonlPath);
-  let humanSeen = false;
-  const ledger = enqueueLedger();
+  let lastPromptHuman = false;
+  const ledger = enqueueLedger(origin);
   forEachJsonlRecord(jsonlPath, (record) => {
     if (typeof record["cwd"] === "string") cwd = record["cwd"];
     const tsStr = record["timestamp"];
@@ -446,30 +484,41 @@ export function loadSessionEvents(
       events.push({ ts, kind: "work", presence: false, reactionAnchor, ...edits });
     } else {
       ledger.settle(record);
-      const c = classifyRecord(record);
-      const promptText = c.kind === "prompt" ? claudePromptText(record) : null;
-      const sender = promptText === null ? null : promptSender(promptText, origin, options);
-      if (sender === "relay" || (sender === "machine" && origin === "t3")) {
-        events.push({ ts, kind: "work", presence: false, relayed: true, ...(origin === "t3" ? { via: "t3" as const } : {}), reactionAnchor, ...edits });
-        return;
-      }
-      // T3 Code cancels its agent-only sessions itself, with the same text as a person's stop.
-      const agentCancel = origin === "t3" && !humanSeen && promptText?.trimStart().startsWith("[Request interrupted");
-      if (agentCancel || (origin === "headless" && sender !== "human")) {
-        events.push({ ts, kind: "work", presence: false, reactionAnchor, ...edits });
-        return;
-      }
-      if (c.kind === "prompt") humanSeen = true;
+      const isEnqueue = record["type"] === "queue-operation" && record["operation"] === "enqueue";
+      const event: SessionEvent = { ts, kind: "work", presence: false, reactionAnchor, ...edits };
+      events.push(event);
       // Headless runs and T3 Code enqueue every prompt, so an enqueue there
       // does not prove that the agent was working while the person typed.
-      const midTurn = c.kind === "prompt" && record["type"] === "queue-operation" && origin === "interactive";
-      const via = c.kind !== "prompt" || origin === "interactive" ? undefined : origin === "t3" ? "t3" as const : "human-relay" as const;
-      const event: SessionEvent = { ts, kind: c.kind, presence: c.presence, reactionAnchor, ...edits, ...(midTurn ? { midTurn: true } : {}), ...(via ? { via } : {}) };
-      events.push(event);
-      if (midTurn) ledger.add(record, () => {
-        event.kind = "work";
-        event.presence = false;
-        delete event.midTurn;
+      const markSender = (text: string, sentVia: SessionOrigin): void => {
+        const sender = promptSender(text, sentVia, options);
+        if (sender === "human") {
+          event.kind = "prompt";
+          event.presence = true;
+          if (isEnqueue && sentVia === "interactive") event.midTurn = true;
+        } else if (sender === "relay" || sentVia === "t3") event.relayed = true;
+        if (sentVia === "t3") event.via = "t3";
+        else if (sentVia === "headless" && sender === "human") event.via = "human-relay";
+        lastPromptHuman = sender === "human";
+      };
+      const c = classifyRecord(record);
+      const promptText = c.kind === "prompt" ? claudePromptText(record) : null;
+      if (promptText !== null) {
+        // T3 Code cancels agent work itself, with the same text as a person's stop.
+        const agentCancel = origin === "t3" && !lastPromptHuman && promptText.trimStart().startsWith("[Request interrupted");
+        // A typed prompt is human even in a session that a headless run started.
+        if (!agentCancel) markSender(promptText, isHumanPromptSource(record["promptSource"]) ? "interactive" : origin);
+      } else if (origin !== "headless") {
+        event.kind = c.kind;
+        event.presence = c.presence;
+      }
+      if (isEnqueue && (event.kind === "prompt" || typeof record["content"] !== "string")) ledger.add(record, {
+        revoke() {
+          event.kind = "work";
+          event.presence = false;
+          delete event.midTurn;
+          delete event.via;
+        },
+        grant(text) { markSender(text, origin); },
       });
     }
   });
