@@ -25,6 +25,8 @@ export interface SessionEvent {
   session?: string;
   /** Prompt delivered by another agent, excluded from human input. */
   relayed?: true;
+  /** Front end that delivered this prompt, for the report's T3 Code and human-relay counts. */
+  via?: "t3" | "human-relay";
   /** True for assistant output a later human prompt can genuinely react to. */
   reactionAnchor?: boolean;
   /** A human enqueue typed while the agent was running. */
@@ -37,6 +39,8 @@ export interface SessionEvent {
 
 export interface TimelineLoadOptions {
   relayPrefixes?: readonly string[];
+  /** Prefixes that mark a person's own message inside a headless run. */
+  humanRelayPrefixes?: readonly string[];
   /** Skip event bodies in append-only files older than this cutoff. */
   pruneBeforeMs?: number;
   /** Mutable report of files whose event bodies were skipped. */
@@ -112,6 +116,52 @@ function cwdFromJsonl(file: string): string | null {
   }, { maxLines: 200, chunkSize: 64 * 1024 });
   if (stat) cwdCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, cwd });
   return cwd;
+}
+
+/**
+ * How a session receives its prompts. "headless" (`claude -p`, `codex exec`)
+ * is machine work unless a prompt carries a human-relay prefix. "t3" is the T3
+ * Code front end, which delivers typed and agent-sent messages the same way.
+ */
+export type SessionOrigin = "interactive" | "headless" | "t3";
+
+/** Openings that T3 Code writes before messages sent by agents or by its server. */
+const T3_AGENT_PREFIXES = ["[T3 Code:", "Delegated task finished. Read the result with task_status"];
+
+/** One decision for the timeline and the worklog. Exclusions win over human relays. */
+export function promptSender(
+  text: string,
+  origin: SessionOrigin,
+  options: Pick<TimelineLoadOptions, "relayPrefixes" | "humanRelayPrefixes"> = {}
+): "human" | "relay" | "machine" {
+  if (isRelayedPrompt(text, options.relayPrefixes ?? [])) return "relay";
+  if (origin === "t3" && isRelayedPrompt(text, T3_AGENT_PREFIXES)) return "machine";
+  if (origin === "headless" && !isRelayedPrompt(text, options.humanRelayPrefixes ?? [])) return "machine";
+  return "human";
+}
+
+const originCache = new Map<string, { mtimeMs: number; size: number; origin: SessionOrigin }>();
+
+/**
+ * Enqueue records carry no entrypoint and usually precede the first record
+ * that does, so the origin is a property of the file. No measured file mixes
+ * entrypoints.
+ */
+export function claudeSessionOrigin(file: string): SessionOrigin {
+  let stat: fs.Stats | undefined;
+  try { stat = fs.statSync(file); } catch { /* The reader reports unreadable files. */ }
+  const cached = originCache.get(file);
+  if (stat && cached?.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.origin;
+  let origin: SessionOrigin = "interactive";
+  forEachJsonlRecord(file, (record) => {
+    const entrypoint = record["entrypoint"];
+    if (typeof entrypoint !== "string") return;
+    if (entrypoint === "sdk-cli") origin = "headless";
+    else if (entrypoint === "t3-code") origin = "t3";
+    return false;
+  }, { chunkSize: 64 * 1024 });
+  if (stat) originCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, origin });
+  return origin;
 }
 
 /** Match each transcript's own cwd, allowing cwd-less exact-hash history. */
@@ -319,7 +369,7 @@ export function isRelayedPrompt(text: string, prefixes: readonly string[]): bool
 }
 
 /** Only the record's own prompt text; question answers are never relayed. */
-function claudePromptText(record: Record<string, unknown>): string | null {
+export function claudePromptText(record: Record<string, unknown>): string | null {
   if (claudeQuestionAnswers(record)) return null;
   if (record["type"] === "queue-operation" && record["operation"] === "enqueue") {
     return typeof record["content"] === "string" ? record["content"] : null;
@@ -353,6 +403,8 @@ export function loadSessionEvents(
   }
   const events: SessionEvent[] = [];
   let cwd = cwdFromJsonl(jsonlPath) ?? projectPath;
+  const origin = forceWork ? "headless" : claudeSessionOrigin(jsonlPath);
+  let humanSeen = false;
   forEachJsonlRecord(jsonlPath, (record) => {
     if (typeof record["cwd"] === "string") cwd = record["cwd"];
     const tsStr = record["timestamp"];
@@ -372,12 +424,23 @@ export function loadSessionEvents(
     } else {
       const c = classifyRecord(record);
       const promptText = c.kind === "prompt" ? claudePromptText(record) : null;
-      if (promptText !== null && isRelayedPrompt(promptText, options.relayPrefixes ?? [])) {
-        events.push({ ts, kind: "work", presence: false, relayed: true, reactionAnchor, ...edits });
+      const sender = promptText === null ? null : promptSender(promptText, origin, options);
+      if (sender === "relay" || (sender === "machine" && origin === "t3")) {
+        events.push({ ts, kind: "work", presence: false, relayed: true, ...(origin === "t3" ? { via: "t3" as const } : {}), reactionAnchor, ...edits });
         return;
       }
-      const midTurn = c.kind === "prompt" && record["type"] === "queue-operation";
-      events.push({ ts, kind: c.kind, presence: c.presence, reactionAnchor, ...edits, ...(midTurn ? { midTurn: true } : {}) });
+      // T3 Code cancels its agent-only sessions itself, with the same text as a person's stop.
+      const agentCancel = origin === "t3" && !humanSeen && promptText?.trimStart().startsWith("[Request interrupted");
+      if (agentCancel || (origin === "headless" && sender !== "human")) {
+        events.push({ ts, kind: "work", presence: false, reactionAnchor, ...edits });
+        return;
+      }
+      if (c.kind === "prompt") humanSeen = true;
+      // Headless runs and T3 Code enqueue every prompt, so an enqueue there
+      // does not prove that the agent was working while the person typed.
+      const midTurn = c.kind === "prompt" && record["type"] === "queue-operation" && origin === "interactive";
+      const via = c.kind !== "prompt" || origin === "interactive" ? undefined : origin === "t3" ? "t3" as const : "human-relay" as const;
+      events.push({ ts, kind: c.kind, presence: c.presence, reactionAnchor, ...edits, ...(midTurn ? { midTurn: true } : {}), ...(via ? { via } : {}) });
     }
   });
   events.sort((a, b) => a.ts - b.ts);

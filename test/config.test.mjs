@@ -17,7 +17,7 @@ test("config resolves XDG or home defaults and tolerates only a missing default 
     process.env.XDG_CONFIG_HOME = dir;
     const file = path.join(dir, "agent-hours/config.json");
     assert.equal(defaultConfigPath(), file);
-    assert.deepEqual(loadConfig(), { relayPrefixes: [], clients: {} });
+    assert.deepEqual(loadConfig(), { relayPrefixes: [], humanRelayPrefixes: [], clients: {} });
     assert.throws(() => loadConfig(file), (error) => error.message.includes(file) && /cannot read file/.test(error.message));
     fs.mkdirSync(path.dirname(file));
     for (const [value, problem] of [
@@ -33,7 +33,7 @@ test("config resolves XDG or home defaults and tolerates only a missing default 
       assert.throws(() => loadConfig(), /relayPrefixes must not start with whitespace/);
     }
     fs.writeFileSync(file, "{}");
-    assert.deepEqual(loadConfig(file), { relayPrefixes: [], clients: {} });
+    assert.deepEqual(loadConfig(file), { relayPrefixes: [], humanRelayPrefixes: [], clients: {} });
   } finally {
     if (previous === undefined) delete process.env.XDG_CONFIG_HOME;
     else process.env.XDG_CONFIG_HOME = previous;

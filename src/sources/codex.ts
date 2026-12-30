@@ -10,8 +10,8 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { agentEditedFiles, normalizeEditedPath } from "../edits.js";
 import { forEachJsonlRecord, isLogFileBefore } from "../jsonl.js";
-import { isRelayedPrompt } from "../core.js";
-import type { NamedSession, SessionEvent, TimelineLoadOptions } from "../core.js";
+import { promptSender } from "../core.js";
+import type { SessionOrigin, NamedSession, SessionEvent, TimelineLoadOptions } from "../core.js";
 
 export const CODEX_HOME = process.env["CODEX_HOME"] || path.join(os.homedir(), ".codex");
 export const CODEX_SESSIONS_BASE = path.join(CODEX_HOME, "sessions");
@@ -26,6 +26,7 @@ export interface CodexSessionFile {
   historyBaseEndOrdinal: number | null;
   interactive: boolean;
   subagent: boolean;
+  origin: SessionOrigin;
   startedAt: number;
 }
 
@@ -63,12 +64,15 @@ export function canonicalProjectPath(p: string): string {
 }
 
 /** Shared adapter/doctor classification of the unflattened session metadata. */
-export function classifyCodexSessionMeta(payload: Record<string, unknown>): { interactive: boolean; subagent: boolean } {
+export function classifyCodexSessionMeta(payload: Record<string, unknown>): Pick<CodexSessionFile, "interactive" | "subagent" | "origin"> {
   const source = payload["source"];
   const subagent = !!(source && typeof source === "object" && "subagent" in source) ||
     payload["thread_source"] === "subagent" || typeof payload["parent_thread_id"] === "string";
+  const origin = payload["originator"] === "T3 Code" ? "t3"
+    : source === "exec" && payload["originator"] !== "Claude Code" ? "headless" : "interactive";
   return {
     subagent,
+    origin,
     interactive: !subagent && payload["originator"] !== "Claude Code" &&
       (source === undefined || (typeof source === "string" && source !== "exec" && source !== "mcp")),
   };
@@ -153,6 +157,20 @@ export function codexHumanInput(record: Record<string, unknown>): { prompt: stri
   return { prompt: null, presence: false };
 }
 
+/** Human input of one session, after the sender decision shared with Claude. */
+export function codexSessionInput(
+  record: Record<string, unknown>,
+  meta: Pick<CodexSessionFile, "interactive" | "subagent" | "origin">,
+  options: TimelineLoadOptions = {}
+): { prompt: string | null; presence: boolean; sender: ReturnType<typeof promptSender> | null } {
+  const headless = meta.origin === "headless" && !meta.subagent;
+  if (!meta.interactive && !headless) return { prompt: null, presence: false, sender: null };
+  const input = codexHumanInput(record);
+  const sender = input.prompt === null ? null : promptSender(input.prompt, meta.origin, options);
+  if (headless && sender !== "human") return { prompt: null, presence: false, sender: null };
+  return { ...input, sender };
+}
+
 function parseEvents(meta: CodexSessionFile, options: TimelineLoadOptions): SessionEvent[] {
   if (isLogFileBefore(meta.file, options.pruneBeforeMs)) {
     if (options.stats) options.stats.prunedFiles++;
@@ -170,8 +188,9 @@ function parseEvents(meta: CodexSessionFile, options: TimelineLoadOptions): Sess
     const p = (r["payload"] ?? {}) as Record<string, unknown>;
     // Bookkeeping often has no following human message (69 of 246 measured cases).
     if (r["type"] === "event_msg" && p["type"] === "thread_settings_applied") return;
-    const input = meta.interactive ? codexHumanInput(r) : { prompt: null, presence: false };
-    const relayed = input.prompt !== null && isRelayedPrompt(input.prompt, options.relayPrefixes ?? []);
+    const input = codexSessionInput(r, meta, options);
+    const relayed = input.sender === "relay" || input.sender === "machine";
+    const via = input.prompt === null || meta.origin === "interactive" ? undefined : meta.origin === "t3" ? "t3" as const : "human-relay" as const;
     const kind: SessionEvent["kind"] = input.prompt !== null && !relayed ? "prompt" : "work";
     const item = (p["item"] ?? {}) as Record<string, unknown>;
     const reactionAnchor =
@@ -182,7 +201,7 @@ function parseEvents(meta: CodexSessionFile, options: TimelineLoadOptions): Sess
       (meta.interactive && r["type"] === "realtime_item" &&
         p["type"] === "transcript_segment" && p["role"] === "assistant");
     const agentEdits = agentEditedFiles(r, "codex").map((file) => normalizeEditedPath(file, meta.cwd));
-    events.push({ ts, kind, presence: relayed ? false : input.presence, ...(relayed ? { relayed: true as const } : {}), reactionAnchor, ...(agentEdits.length ? { agentEdits } : {}) });
+    events.push({ ts, kind, presence: relayed ? false : input.presence, ...(relayed ? { relayed: true as const } : {}), ...(via ? { via } : {}), reactionAnchor, ...(agentEdits.length ? { agentEdits } : {}) });
   });
   events.sort((a, b) => a.ts - b.ts);
   return events;
@@ -221,7 +240,7 @@ function scanCodexMetadata(
     }
     threads.set(key, segments
       .sort((a, b) => (a.historyBaseEndOrdinal ?? -1) - (b.historyBaseEndOrdinal ?? -1))
-      .map((meta) => ({ ...meta, interactive: base.interactive, subagent: base.subagent })));
+      .map((meta) => ({ ...meta, interactive: base.interactive, subagent: base.subagent, origin: base.origin })));
   }
   return threads;
 }

@@ -148,7 +148,7 @@ export const KNOWN_CODEX_KINDS = new Set([
 // Handled human and nonhuman prompt sources; observed: typed, system, queued.
 export const KNOWN_PROMPT_SOURCES = new Set(["typed", "suggestion_accepted", "system", "queued", "sdk", "hook"]);
 // Handled session routing plus observed bookkeeping originators and source shapes.
-export const KNOWN_ORIGINATORS = new Set(["(missing)", "Claude Code", "codex_exec", "Codex Desktop", "codex-tui",
+export const KNOWN_ORIGINATORS = new Set(["(missing)", "Claude Code", "codex_exec", "T3 Code", "Codex Desktop", "codex-tui",
   "codex_work_desktop", // Human desktop front-end.
   "codex_cli_rs", // Codex CLI front-end used interactively.
 ]);

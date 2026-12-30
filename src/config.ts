@@ -11,6 +11,8 @@ export type ClientsConfig = Record<string, ClientConfig>;
 
 export interface AgentHoursConfig {
   relayPrefixes: string[];
+  /** Mark a person's own message inside a headless run. */
+  humanRelayPrefixes: string[];
   clients: ClientsConfig;
 }
 
@@ -25,7 +27,7 @@ export function loadConfig(explicitPath?: string): AgentHoursConfig {
   try {
     text = fs.readFileSync(file, "utf8");
   } catch (error) {
-    if (explicitPath === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return { relayPrefixes: [], clients: {} };
+    if (explicitPath === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return { relayPrefixes: [], humanRelayPrefixes: [], clients: {} };
     throw problem(`cannot read file (${(error as NodeJS.ErrnoException).code ?? "unknown error"})`);
   }
   let value: unknown;
@@ -34,13 +36,21 @@ export function loadConfig(explicitPath?: string): AgentHoursConfig {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw problem("root must be an object");
   const config = value as Record<string, unknown>;
   for (const key of Object.keys(config)) {
-    if (key !== "relayPrefixes" && key !== "clients") throw problem(`unknown top-level key ${JSON.stringify(key)}`);
+    if (key !== "relayPrefixes" && key !== "humanRelayPrefixes" && key !== "clients") throw problem(`unknown top-level key ${JSON.stringify(key)}`);
   }
-  const prefixes = "relayPrefixes" in config ? config["relayPrefixes"] : [];
-  if (!Array.isArray(prefixes) || prefixes.some((prefix) => typeof prefix !== "string" || prefix.length === 0)) {
-    throw problem("relayPrefixes must be an array of non-empty strings");
+  const prefixList = (key: "relayPrefixes" | "humanRelayPrefixes"): string[] => {
+    const prefixes = key in config ? config[key] : [];
+    if (!Array.isArray(prefixes) || prefixes.some((prefix) => typeof prefix !== "string" || prefix.length === 0)) {
+      throw problem(`${key} must be an array of non-empty strings`);
+    }
+    if (prefixes.some((prefix) => /^\s/.test(prefix))) throw problem(`${key} must not start with whitespace`);
+    return prefixes;
+  };
+  const relayPrefixes = prefixList("relayPrefixes");
+  const humanRelayPrefixes = prefixList("humanRelayPrefixes");
+  if (humanRelayPrefixes.some((human) => relayPrefixes.some((relay) => human.startsWith(relay) || relay.startsWith(human)))) {
+    throw problem("relayPrefixes and humanRelayPrefixes must not overlap");
   }
-  if (prefixes.some((prefix) => /^\s/.test(prefix))) throw problem("relayPrefixes must not start with whitespace");
   const object = (value: unknown): value is Record<string, unknown> =>
     !!value && typeof value === "object" && !Array.isArray(value);
   const rawClients = "clients" in config ? config["clients"] : {};
@@ -82,5 +92,5 @@ export function loadConfig(explicitPath?: string): AgentHoursConfig {
       }),
     } });
   }
-  return { relayPrefixes: prefixes, clients };
+  return { relayPrefixes, humanRelayPrefixes, clients };
 }

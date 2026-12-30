@@ -2,6 +2,19 @@
 
 All notable changes are documented here, following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Count `claude -p` sessions as machine work. Each prompt left an enqueue record that counted as a human message typed mid-turn, so scripts and agents added up to ten minutes of attention per run. Past reports can show fewer attention hours. Total time does not change.
+- Count messages that agents send through T3 Code as machine work, in Claude and Codex sessions, without configuration. Typed T3 Code messages stay human, but their enqueue no longer proves mid-turn presence. An interrupt in a T3 Code session counts as human only after a typed message.
+- Leave these machine prompts out of worklogs.
+
+### Added
+
+- `humanRelayPrefixes` in the configuration marks your own messages that a bot forwards to `claude -p` or `codex exec`.
+- Reports show how many T3 Code messages counted as human and as agent, and how many human messages were relayed to headless runs. JSON adds `t3Prompts` and `humanRelayedPrompts`.
+
 ## [0.8.0] - 2026-12-06
 
 ### Added

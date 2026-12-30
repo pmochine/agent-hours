@@ -383,6 +383,7 @@ async function main(): Promise<void> {
   // window that began in a pruned file can differ.
   const loadOptions: TimelineLoadOptions = {
     relayPrefixes,
+    humanRelayPrefixes: config.humanRelayPrefixes,
     ...(args.since ? { pruneBeforeMs: sinceMs - 24 * 3600_000 } : {}),
     stats: { prunedFiles: 0 },
   };
@@ -504,10 +505,10 @@ async function main(): Promise<void> {
     const logs: Map<string, HourLog>[] = [];
     if (wantClaude) {
       for (const dir of claudeProjectDirs) {
-        logs.push(collectWorklog(dir, sinceMs, untilMs, timeZone, projectPath ?? undefined));
+        logs.push(collectWorklog(dir, sinceMs, untilMs, timeZone, projectPath ?? undefined, true, loadOptions));
       }
     }
-    if (wantCodex && projectPath) logs.push(collectCodexWorklog(projectPath, sinceMs, untilMs, timeZone));
+    if (wantCodex && projectPath) logs.push(collectCodexWorklog(projectPath, sinceMs, untilMs, timeZone, undefined, loadOptions));
     if (agySessions.length) logs.push(collectAgyWorklog(agySessions, sinceMs, untilMs, timeZone));
     const worklog = mergeWorklogMaps(logs);
     if (args.csv && !args["worklog-json"]) {
@@ -541,6 +542,9 @@ async function main(): Promise<void> {
   console.log(`Total events: ${inRange.length.toLocaleString("en-US")}`);
   const relayedPrompts = inRange.filter((event) => event.relayed).length;
   if (relayedPrompts > 0) console.log(`Relayed prompts (not counted as human input): ${relayedPrompts}`);
+  const { t3Prompts, humanRelayedPrompts } = promptOrigins(inRange);
+  if (t3Prompts.human + t3Prompts.agent > 0) console.log(`T3 Code messages: ${t3Prompts.human} counted as human, ${t3Prompts.agent} as agent`);
+  if (humanRelayedPrompts > 0) console.log(`Human messages relayed to headless runs: ${humanRelayedPrompts}`);
   console.log();
   console.log("Activity at different idle caps:");
   console.log(`  ${"Cap".padEnd(8)} ${"with cap bonus".padEnd(16)} ${"strict (pause>cap=0)".padEnd(22)}`);
@@ -927,6 +931,16 @@ function printWorklog(
   }
 }
 
+/** Message counts that let a person spot a wrong T3 Code or relay classification. */
+function promptOrigins(events: SessionEvent[]): { t3Prompts: { human: number; agent: number }; humanRelayedPrompts: number } {
+  const t3 = events.filter((event) => event.via === "t3");
+  const human = t3.filter((event) => event.kind === "prompt").length;
+  return {
+    t3Prompts: { human, agent: t3.length - human },
+    humanRelayedPrompts: events.filter((event) => event.via === "human-relay").length,
+  };
+}
+
 function printJson(
   projectDir: string,
   args: { since?: string; until?: string },
@@ -968,6 +982,7 @@ function printJson(
         projectDir,
         relayPrefixes,
         relayedPrompts: merged.filter((event) => event.relayed && event.ts >= sinceMs && event.ts < untilMs).length,
+        ...promptOrigins(merged.filter((event) => event.ts >= sinceMs && event.ts < untilMs)),
         since: args.since ?? null,
         until: args.until ?? null,
         capMinutes: cap,

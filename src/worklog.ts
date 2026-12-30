@@ -13,12 +13,16 @@ import {
   claudeProjectFiles,
   claudeQuestionAnswers,
   classifyRecord,
+  claudePromptText,
+  claudeSessionOrigin,
+  promptSender,
+  type TimelineLoadOptions,
   type TimeZoneSpec,
 } from "./core.js";
 import { forEachJsonlRecord, isLogFileBefore } from "./jsonl.js";
 import {
   findCodexSessionFiles,
-  codexHumanInput,
+  codexSessionInput,
   type CodexSessionBase,
 } from "./sources/codex.js";
 import type { ScannedAgySession } from "./sources/agy.js";
@@ -68,7 +72,8 @@ export function collectWorklog(
   untilMs: number,
   timeZone: TimeZoneSpec,
   projectPath?: string,
-  includeDescendants = true
+  includeDescendants = true,
+  options: TimelineLoadOptions = {}
 ): Map<string, HourLog> {
   const hours = new Map<string, HourLog>();
   const bucket = (ts: number): HourLog => {
@@ -83,6 +88,7 @@ export function collectWorklog(
 
   for (const file of claudeProjectFiles(projectDir, projectPath, includeDescendants, { pruneBeforeMs: sinceMs })) {
     const isSubagent = isClaudeSubagentFile(file, projectDir);
+    const origin = isSubagent ? "headless" : claudeSessionOrigin(file);
     forEachJsonlRecord(file, (r) => {
       const tsStr = r["timestamp"];
       if (typeof tsStr !== "string") return;
@@ -94,7 +100,10 @@ export function collectWorklog(
 
       // Human prompts (top-level transcripts only — subagent "user" msgs are machine)
       if (!isSubagent && r["isSidechain"] !== true) {
-        if (type === "user" && !r["isMeta"] && !r["isCompactSummary"]) {
+        const promptText = claudePromptText(r);
+        // Relays stay as topic evidence. Machine prompts of T3 Code and headless runs do not.
+        const machine = promptText === null ? origin === "headless" : promptSender(promptText, origin, options) === "machine";
+        if (!machine && type === "user" && !r["isMeta"] && !r["isCompactSummary"]) {
           const src = r["promptSource"];
           if (isHumanPromptSource(src) || src === undefined) {
             const answers = src === undefined && classifyRecord(r).kind === "prompt" ? claudeQuestionAnswers(r) : null;
@@ -127,6 +136,7 @@ export function collectWorklog(
           }
         }
         if (
+          !machine &&
           type === "queue-operation" &&
           r["operation"] === "enqueue" &&
           typeof r["content"] === "string" &&
@@ -188,7 +198,8 @@ export function collectCodexWorklog(
   sinceMs: number,
   untilMs: number,
   timeZone: TimeZoneSpec,
-  baseDir?: CodexSessionBase
+  baseDir?: CodexSessionBase,
+  options: TimelineLoadOptions = {}
 ): Map<string, HourLog> {
   const hours = new Map<string, HourLog>();
   const bucket = (ts: number): HourLog => {
@@ -212,10 +223,8 @@ export function collectCodexWorklog(
       if (Number.isNaN(ts) || ts < effectiveSince || ts >= untilMs) return;
       for (const file of agentEditedFiles(r, "codex")) bucket(ts).filesEdited.add(file);
       const payload = (r["payload"] ?? {}) as Record<string, unknown>;
-      if (meta.interactive) {
-        const input = codexHumanInput(r);
-        if (input.prompt !== null) bucket(ts).prompts.push(excerpt(input.prompt));
-      }
+      const input = codexSessionInput(r, meta, options);
+      if (input.prompt !== null && input.sender !== "machine") bucket(ts).prompts.push(excerpt(input.prompt));
 
       if (r["type"] === "response_item") {
         // Legacy Codex tool-call schema. Newer logs expose richer normalized
